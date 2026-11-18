@@ -60,33 +60,18 @@ export function useChat() {
       setTypingUserId(isTyping ? userId : null);
     };
 
-    // Socket.IO rooms are connection-scoped. Rejoin the active conversation
-    // after reconnecting (for example after a mobile network handover).
-    const handleConnect = () => {
-      const activeRoomId = selectedRoomIdRef.current;
-      if (activeRoomId) socket.emit("join_room", activeRoomId);
-    };
-
-    socket.on("connect", handleConnect);
     socket.on("new_message", handleNewMessage);
     socket.on("typing", handleTyping);
     return () => {
-      socket.off("connect", handleConnect);
       socket.off("new_message", handleNewMessage);
       socket.off("typing", handleTyping);
     };
   }, [user?.id]);
 
   const selectRoom = useCallback((roomId: string) => {
-    const socket = getSocket();
-    const previousRoomId = selectedRoomIdRef.current;
-    if (previousRoomId && previousRoomId !== roomId) {
-      socket.emit("leave_room", previousRoomId);
-    }
-    selectedRoomIdRef.current = roomId;
     setSelectedRoomId(roomId);
     setTypingUserId(null);
-    socket.emit("join_room", roomId);
+    getSocket().emit("join_room", roomId);
     setLoadingMessages(true);
     chatApi
       .messages(roomId)

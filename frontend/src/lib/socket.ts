@@ -1,94 +1,79 @@
 import { io, type Socket } from "socket.io-client";
-import {
-  API_BASE_URL,
-  getAccessToken,
-  onAccessTokenChange,
-  refreshAccessToken,
-} from "@/lib/api";
+import { API_BASE_URL } from "@/lib/api";
 
+/**
+ * The backend serves Socket.IO on the same origin/port as the REST API.
+ * Remove the trailing "/api" suffix to get the server base URL.
+ *
+ * Authentication is handled through the HttpOnly session cookie.
+ * The browser sends the cookie automatically because withCredentials
+ * is enabled.
+ */
 const SOCKET_URL = API_BASE_URL.replace(/\/api\/?$/, "").replace(/\/$/, "");
 
 let socket: Socket | null = null;
-let unsubscribeToken: (() => void) | null = null;
-let refreshInFlight: Promise<void> | null = null;
-
-async function reconnectWithFreshToken(current: Socket) {
-  if (refreshInFlight) return refreshInFlight;
-
-  refreshInFlight = (async () => {
-    const token = await refreshAccessToken();
-    if (!token || socket !== current) {
-      current.disconnect();
-      return;
-    }
-
-    // Socket.IO calls the auth callback on the next connection attempt.
-    current.disconnect();
-    current.connect();
-  })().finally(() => {
-    refreshInFlight = null;
-  });
-
-  return refreshInFlight;
-}
 
 /**
- * One shared Socket.IO connection. The API's current authentication contract
- * is a short-lived Bearer access token in the handshake, refreshed through the
- * HttpOnly refresh cookie. Do not switch this to cookie-only auth unless the
- * backend socket middleware is migrated at the same time.
+ * Returns a shared authenticated Marketplace chat socket.
+ *
+ * The HttpOnly session cookie is used for authentication.
+ * No access token is exposed to JavaScript.
  */
 export function getSocket(): Socket {
-  if (!SOCKET_URL) throw new Error("Socket.IO server URL is not configured.");
+  if (!SOCKET_URL) {
+    throw new Error("Socket.IO server URL is not configured.");
+  }
 
   if (!socket) {
-    const current = io(SOCKET_URL, {
+    const s = io(SOCKET_URL, {
       withCredentials: true,
       autoConnect: true,
-      auth: (callback) => callback({ token: getAccessToken() }),
+
+      // Automatic reconnection.
       reconnection: true,
       reconnectionAttempts: Infinity,
       reconnectionDelay: 800,
       reconnectionDelayMax: 5000,
+
+      // Connection timeout.
       timeout: 20000,
+
+      // Prefer WebSocket, fall back to HTTP long-polling.
       transports: ["websocket", "polling"],
     });
 
-    socket = current;
+    socket = s;
 
-    unsubscribeToken = onAccessTokenChange((token) => {
-      if (!token) {
-        disconnectSocket();
-        return;
+    /**
+     * Handle authentication failures.
+     * Do not keep retrying with an invalid session.
+     */
+    s.on("connect_error", (error) => {
+      const message = error.message?.toLowerCase() || "";
+
+      if (
+        message.includes("not authenticated") ||
+        message.includes("session invalid") ||
+        message.includes("session_invalid")
+      ) {
+        s.disconnect();
       }
-      if (current.connected) current.emit("update_token", token);
-    });
-
-    current.on("token_expired", () => {
-      void reconnectWithFreshToken(current);
-    });
-
-    current.on("connect_error", (error) => {
-      if (error.message === "ACCESS_TOKEN_EXPIRED") {
-        void reconnectWithFreshToken(current);
-      }
-    });
-
-    current.on("session_invalid", () => {
-      current.disconnect();
     });
   }
 
   return socket;
 }
 
+/**
+ * Disconnects the shared socket and releases its listeners.
+ *
+ * Call this when the user logs out or the chat connection
+ * is no longer required.
+ */
 export function disconnectSocket(): void {
-  unsubscribeToken?.();
-  unsubscribeToken = null;
+  if (!socket) return;
 
-  if (socket) {
-    socket.removeAllListeners();
-    socket.disconnect();
-    socket = null;
-  }
+  socket.removeAllListeners();
+  socket.disconnect();
+  socket = null;
 }

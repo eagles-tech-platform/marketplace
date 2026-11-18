@@ -136,15 +136,168 @@ async function enrollNewUser(user) {
   } catch (err) { console.error("[subscriptions] enrollNewUser:", err.message); }
 }
 
+/**
+ * Resolve an unfinished initial checkout before allowing another one.
+ * A pending gateway transaction must never be duplicated. If we saved the
+ * hosted checkout URL, return that exact URL so the customer can continue.
+ * Only terminal gateway outcomes release the subscription for a new attempt.
+ */
+async function resumeOrReleasePendingCheckout(subscription, res) {
+  const payment = await Payment.findOne({
+    user: subscription.user,
+    purpose: "subscription_initial",
+    "meta.subscriptionId": String(subscription._id),
+  }).sort({ createdAt: -1 });
+
+  if (!payment || payment.status === "not_paid" || payment.status === "failed") {
+    subscription.status = "not_paid";
+    subscription.autoRenew = false;
+    subscription.lastFailureCode = payment?.meta?.gatewayStatus || "checkout_not_completed";
+    await subscription.save();
+    return null;
+  }
+
+  if (payment.status === "success") {
+    let verified;
+    try {
+      verified = payment.provider === "paystack"
+        ? await paystack.verifyTransaction(payment.reference)
+        : await flutterwave.verifyByReference(payment.reference);
+    } catch (err) {
+      console.warn("[subscriptions] successful payment re-verification deferred:", err.message);
+      return res.status(503).json({ message: "Your payment was received. We are finishing subscription activation; please refresh shortly." });
+    }
+    const gatewayStatus = String(verified?.status || "").toLowerCase();
+    const successful = payment.provider === "paystack"
+      ? gatewayStatus === "success"
+      : ["successful", "succeeded"].includes(gatewayStatus);
+    if (successful) {
+      await activateFromVerifiedPayment(payment, verified, payment.provider);
+      const activated = await Subscription.findById(subscription._id);
+      if (activated?.status === "pending") {
+        return res.status(503).json({ message: "Your payment was received. We are finishing subscription activation; please refresh shortly." });
+      }
+      return res.status(200).json({
+        message: "Your previous payment has been verified. Your subscription is now active.",
+        subscription: activated,
+        resumed: true,
+        alreadyPaid: true,
+      });
+    }
+    const activated = await Subscription.findById(subscription._id);
+    if (activated?.status === "pending") {
+      return res.status(503).json({ message: "Your payment was received. We are finishing subscription activation; please refresh shortly." });
+    }
+    return res.status(409).json({
+      message: "This subscription payment has already been completed.",
+      subscription: activated || subscription,
+    });
+  }
+
+  if (payment.status !== "pending") return null;
+
+  let verified;
+  try {
+    verified = payment.provider === "paystack"
+      ? await paystack.verifyTransaction(payment.reference)
+      : await flutterwave.verifyByReference(payment.reference);
+  } catch (err) {
+    console.warn("[subscriptions] existing checkout verification deferred:", err.message);
+    return res.status(503).json({
+      message: "We are checking your previous payment with the payment provider. Please wait a moment and try again; a second charge has not been started.",
+    });
+  }
+
+  const gatewayStatus = String(verified?.status || "").toLowerCase();
+  const successful = payment.provider === "paystack"
+    ? gatewayStatus === "success"
+    : ["successful", "succeeded"].includes(gatewayStatus);
+
+  if (successful) {
+    await activateFromVerifiedPayment(payment, verified, payment.provider);
+    const activated = await Subscription.findById(subscription._id);
+    return res.status(200).json({
+      message: "Your previous payment has been verified. Your subscription is now active.",
+      subscription: activated,
+      resumed: true,
+      alreadyPaid: true,
+    });
+  }
+
+  const stillProcessing = ["pending", "processing", "in_process", "initiated", "awaiting_payment", "not_found", ""].includes(gatewayStatus);
+  if (stillProcessing) {
+    const checkoutUrl = payment.meta?.checkoutUrl;
+    if (checkoutUrl) {
+      return res.status(200).json({
+        message: "Your previous checkout is still available. Continue with that payment instead of starting another one.",
+        checkoutUrl,
+        reference: payment.reference,
+        subscriptionId: String(subscription._id),
+        gateway: payment.provider,
+        currency: payment.currency,
+        amount: payment.amount,
+        interval: subscription.interval,
+        audience: subscription.audience,
+        resumed: true,
+      });
+    }
+
+    // Older deployments did not persist the hosted URL. We cannot reconstruct
+    // it from a tx_ref, and must not create another charge while the old
+    // transaction may still be payable.
+    return res.status(409).json({
+      message: "Your earlier payment is still pending. Return to the original payment tab to continue. If you no longer have it, wait for the provider to finalize the attempt or contact support; starting another checkout now could charge you twice.",
+      reference: payment.reference,
+    });
+  }
+
+  const wasCancelled = ["cancelled", "canceled", "abandoned"].includes(gatewayStatus);
+  const terminalFailure = ["failed", "declined", "rejected", "error", "reversed", "expired"].includes(gatewayStatus);
+  if (wasCancelled || terminalFailure) {
+    await Payment.updateOne({ _id: payment._id, status: "pending" }, {
+      $set: {
+        status: wasCancelled ? "not_paid" : "failed",
+        "meta.gatewayStatus": gatewayStatus,
+        "meta.verifiedAt": new Date(),
+      },
+    });
+    subscription.status = "not_paid";
+    subscription.autoRenew = false;
+    subscription.cancelledAt = wasCancelled ? new Date() : subscription.cancelledAt;
+    subscription.lastFailureCode = gatewayStatus || "payment_failed";
+    await subscription.save();
+    return null;
+  }
+
+  // Unknown provider states are treated conservatively as pending.
+  return res.status(409).json({
+    message: "The payment provider has not returned a final result yet. Your existing checkout is being preserved to prevent a duplicate charge.",
+    reference: payment.reference,
+  });
+}
+
 async function subscribe(req, res) {
   try {
     const { planId, interval, gateway, currency, audience = "customer", consent } = req.body || {};
     if (!planId || !["monthly", "quarterly", "annual"].includes(interval) || !["paystack", "flutterwave"].includes(gateway) || !["customer", "provider"].includes(audience) || !["NGN", "USD"].includes(currency)) {
       return res.status(400).json({ message: "Provide planId, interval, gateway, currency (NGN/USD) and audience (customer/provider)." });
     }
-    if (consent !== true) return res.status(400).json({ message: "You must explicitly authorize recurring billing before continuing." });
     if (audience === "provider" && !req.user.canBeProvider) return res.status(403).json({ message: "Only provider-enabled accounts can buy provider membership." });
     if (audience === "customer" && !req.user.canBeCustomer) return res.status(403).json({ message: "This account cannot buy customer membership." });
+
+    const existing = await Subscription.findOne({ user: req.user._id, audience });
+    const hasRecordedConsent = existing?.status === "pending" &&
+      existing.metadata?.consentVersion && existing.metadata?.consentAt;
+    if (consent !== true && !hasRecordedConsent) {
+      return res.status(400).json({ message: "You must explicitly authorize recurring billing before continuing." });
+    }
+    if (existing && ["active", "past_due", "non_renewing"].includes(existing.status)) {
+      return res.status(409).json({ message: "You already have an active membership for this account type. Manage or cancel it before purchasing another one.", subscription: existing });
+    }
+    if (existing?.status === "pending") {
+      const pendingResult = await resumeOrReleasePendingCheckout(existing, res);
+      if (pendingResult) return pendingResult;
+    }
 
     const plan = await SubscriptionPlan.findById(planId);
     if (!plan || !plan.isActive || (plan.role !== "both" && plan.role !== audience)) return res.status(404).json({ message: "Plan is unavailable for this account type." });
@@ -158,10 +311,6 @@ async function subscribe(req, res) {
     }
     if (gateway === "paystack" && !process.env.SUBSCRIPTION_TOKEN_ENCRYPTION_KEY) return res.status(503).json({ message: "Paystack recurring billing is not configured. Contact support." });
 
-    const existing = await Subscription.findOne({ user: req.user._id, audience });
-    if (existing && ["pending", "active", "past_due", "non_renewing"].includes(existing.status)) {
-      return res.status(409).json({ message: "You already have a subscription in progress for this account type.", subscription: existing });
-    }
     if (gateway === "flutterwave") {
       const otherFlutterwaveMembership = await Subscription.findOne({ user: req.user._id, gateway: "flutterwave", status: { $in: ["pending", "active", "past_due", "non_renewing"] }, audience: { $ne: audience } });
       if (otherFlutterwaveMembership) return res.status(409).json({ message: "This account already has a Flutterwave recurring membership for the other account type. Use Paystack for the second membership or cancel the existing Flutterwave mandate first." });
@@ -189,6 +338,21 @@ async function subscribe(req, res) {
         const tx = await flutterwave.initializeTransaction({ email: req.user.email, name: req.user.name, amountNaira: amount, reference, redirectUrl: callbackUrl, currency, paymentPlanId: gatewayPlan.id, meta: { purpose: "subscription_initial", subscriptionId: String(subscription._id), userId: String(req.user._id), audience, interval } });
         checkoutUrl = tx.link;
       }
+      // Keep the provider-hosted URL so a later visit to Pricing can resume
+      // this exact payment instead of hitting a duplicate-subscription block.
+      try {
+        await Payment.updateOne({ _id: payment._id }, {
+          $set: {
+            "meta.checkoutUrl": checkoutUrl,
+            "meta.checkoutCreatedAt": new Date(),
+          },
+        });
+      } catch (persistError) {
+        // The live checkout URL is still returned to the customer. Do not
+        // mark a possibly payable gateway transaction as failed just because
+        // persisting its resume URL encountered a transient database error.
+        console.error("[subscriptions] checkout URL persistence failed:", persistError.message);
+      }
       return res.status(201).json({ message: "Subscription checkout initialized.", checkoutUrl, reference, subscriptionId: subscription._id, gateway, currency, amount, interval, audience });
     } catch (gatewayError) {
       await Payment.updateOne({ _id: payment._id, status: "pending" }, { status: "failed", "meta.initFailure": true });
@@ -199,6 +363,107 @@ async function subscribe(req, res) {
     console.error("[subscriptions] subscribe:", err.message);
     return res.status(502).json({ message: "Could not initialize subscription checkout." });
   }
+}
+
+/**
+ * Resolve a Flutterwave subscription to its provider-side individual ID.
+ * Prefer Flutterwave's transaction_id filter for newly activated records;
+ * fall back to the customer's email + shared plan, then fail closed unless
+ * exactly one candidate matches. Never infer an ID from a payment-plan ID.
+ */
+async function resolveFlutterwaveSubscriptionId(subscription, verified = null) {
+  if (subscription.gatewaySubscriptionId) {
+    return { id: String(subscription.gatewaySubscriptionId), status: "unknown" };
+  }
+  if (!subscription.gatewayEmail || !subscription.gatewayPlanId) {
+    throw new Error("Flutterwave subscription identity is incomplete (email or payment plan ID missing).");
+  }
+
+  let candidates = [];
+  if (verified?.id) {
+    try {
+      candidates = await flutterwave.listSubscriptions({
+        email: subscription.gatewayEmail,
+        planId: subscription.gatewayPlanId,
+        transactionId: verified.id,
+        status: "active",
+      });
+    } catch (err) {
+      console.warn("[subscriptions] Flutterwave transaction-specific subscription lookup failed:", err.message);
+    }
+  }
+  if (!candidates.length) {
+    candidates = await flutterwave.listSubscriptions({
+      email: subscription.gatewayEmail,
+      planId: subscription.gatewayPlanId,
+      status: "active",
+    });
+  }
+  if (!candidates.length) {
+    // A customer may already have cancelled from Flutterwave's reminder email.
+    candidates = await flutterwave.listSubscriptions({
+      email: subscription.gatewayEmail,
+      planId: subscription.gatewayPlanId,
+      status: "cancelled",
+    });
+  }
+
+  const email = String(subscription.gatewayEmail).trim().toLowerCase();
+  const planId = String(subscription.gatewayPlanId);
+  const expectedAmount = Number(subscription.amount);
+  const matches = candidates.filter((candidate) => {
+    const candidateEmail = String(candidate.customer?.customer_email || candidate.customer?.email || candidate.customer_email || "").trim().toLowerCase();
+    const candidatePlan = String(candidate.plan?.id || candidate.plan || candidate.payment_plan || "");
+    const candidateAmount = Number(candidate.amount);
+    return candidateEmail === email && candidatePlan === planId &&
+      (!Number.isFinite(expectedAmount) || !Number.isFinite(candidateAmount) || candidateAmount === expectedAmount) &&
+      ["active", "cancelled", "canceled", "deactivated"].includes(String(candidate.status || "").toLowerCase());
+  });
+
+  if (matches.length !== 1 || !matches[0]?.id) {
+    throw new Error(matches.length > 1
+      ? "Flutterwave returned multiple matching subscriptions; cancellation was not attempted to avoid cancelling the wrong customer subscription."
+      : "Flutterwave could not identify this customer's active subscription. No local cancellation was recorded.");
+  }
+  subscription.gatewaySubscriptionId = String(matches[0].id);
+  await subscription.save();
+  return { id: subscription.gatewaySubscriptionId, status: String(matches[0].status || "").toLowerCase() };
+}
+
+async function cancelFlutterwaveSubscription(subscription, verified = null) {
+  const providerSubscription = await resolveFlutterwaveSubscriptionId(subscription, verified);
+  let cancelled;
+  if (["cancelled", "canceled", "deactivated"].includes(providerSubscription.status)) {
+    // It was already cancelled through Flutterwave's email/dashboard flow.
+    cancelled = { id: providerSubscription.id };
+  } else {
+    try {
+      cancelled = await flutterwave.cancelSubscription(providerSubscription.id);
+    } catch (cancelError) {
+      const alreadyCancelled = await flutterwave.listSubscriptions({
+        email: subscription.gatewayEmail,
+        planId: subscription.gatewayPlanId,
+        status: "cancelled",
+      });
+      const confirmed = alreadyCancelled.find((item) => String(item.id) === providerSubscription.id &&
+        String(item.customer?.customer_email || item.customer?.email || item.customer_email || "").trim().toLowerCase() === String(subscription.gatewayEmail).trim().toLowerCase() &&
+        String(item.plan?.id || item.plan || item.payment_plan || "") === String(subscription.gatewayPlanId));
+      if (!confirmed) throw cancelError;
+      cancelled = { id: confirmed.id };
+    }
+  }
+  // Provider confirmation is required before changing local renewal state.
+  subscription.gatewaySubscriptionId = String(cancelled.id);
+  subscription.autoRenew = false;
+  subscription.cancelAtPeriodEnd = true;
+  subscription.status = subscription.currentPeriodEnd && subscription.currentPeriodEnd > new Date()
+    ? "non_renewing"
+    : "cancelled";
+  subscription.cancelledAt = new Date();
+  subscription.nextRetryAt = null;
+  subscription.lastFailureCode = null;
+  await subscription.save();
+  return subscription;
 }
 
 async function activateFromVerifiedPayment(payment, verified, gateway) {
@@ -231,7 +496,10 @@ async function activateFromVerifiedPayment(payment, verified, gateway) {
   if (!subscription) throw new Error("Subscription record for verified payment was not found.");
 
   const claimed = await Payment.findOneAndUpdate({ _id: payment._id, status: { $ne: "success" } }, { status: "success", "meta.verifiedAt": new Date() }, { new: true });
-  if (!claimed) return subscription;
+  if (!claimed && payment.status !== "success") return subscription;
+  if (!claimed && payment.status === "success" && String(subscription.lastPayment || "") === String(payment._id)) {
+    return subscription; // Idempotent replay: this payment already granted this period.
+  }
 
   const now = new Date();
   const isRenewal = payment.purpose === "subscription_renewal";
@@ -262,7 +530,19 @@ async function activateFromVerifiedPayment(payment, verified, gateway) {
       subscription.lastFailureCode = "authorization_not_reusable";
     }
   }
-  if (gateway === "flutterwave") subscription.autoRenew = !subscription.cancelAtPeriodEnd;
+  if (gateway === "flutterwave") {
+    subscription.autoRenew = !subscription.cancelAtPeriodEnd;
+    if (!isRenewal && !subscription.gatewaySubscriptionId) {
+      try {
+        await resolveFlutterwaveSubscriptionId(subscription, verified);
+      } catch (lookupError) {
+        // Do not invalidate a verified, paid transaction because Flutterwave's
+        // subscription listing may become visible a few seconds later. The
+        // cancellation route retries discovery before it ever changes local state.
+        console.warn("[subscriptions] Could not persist Flutterwave subscription ID yet:", lookupError.message);
+      }
+    }
+  }
   await subscription.save();
 
   await notify({ userId: subscription.user, type: "payment", title: isRenewal ? "Subscription renewed" : "Subscription activated", message: isRenewal ? `Your ${subscription.interval} subscription renewal was successful.` : `Your ${subscription.interval} subscription is now active.`, link: "/dashboard/settings" });
@@ -404,12 +684,29 @@ async function handleFlutterwaveWebhook(payload) {
   const data = payload?.data || {};
   const eventType = payload?.type || payload?.event;
   if (eventType === "subscription.cancelled" || data.status === "deactivated") {
-    const email = data.customer?.email;
+    const email = String(data.customer?.email || data.customer?.customer_email || "").trim().toLowerCase();
     const planId = String(data.plan?.id || data.payment_plan || "");
-    if (email) {
-      const filter = { gateway: "flutterwave", gatewayEmail: email, status: { $in: ["active", "past_due", "non_renewing"] } };
-      if (planId) filter.gatewayPlanId = planId;
-      await Subscription.updateMany(filter, { $set: { status: "non_renewing", autoRenew: false, cancelAtPeriodEnd: true, cancelledAt: new Date() } });
+    const providerId = data.id ? String(data.id) : "";
+    let sub = providerId
+      ? await Subscription.findOne({ gateway: "flutterwave", gatewaySubscriptionId: providerId })
+      : null;
+    if (!sub && email && planId) {
+      const matches = await Subscription.find({
+        gateway: "flutterwave", gatewayEmail: email, gatewayPlanId: planId,
+        status: { $in: ["active", "past_due", "non_renewing"] },
+      }).limit(2);
+      if (matches.length === 1) sub = matches[0];
+    }
+    if (sub) {
+      sub.gatewaySubscriptionId = sub.gatewaySubscriptionId || providerId || undefined;
+      sub.autoRenew = false;
+      sub.cancelAtPeriodEnd = true;
+      sub.status = sub.currentPeriodEnd && sub.currentPeriodEnd > new Date() ? "non_renewing" : "cancelled";
+      sub.cancelledAt = new Date();
+      sub.nextRetryAt = null;
+      await sub.save();
+    } else {
+      console.warn("[subscriptions] Flutterwave cancellation webhook could not be matched uniquely; no local subscription was changed.");
     }
     return;
   }
@@ -435,6 +732,15 @@ async function handleFlutterwaveWebhook(payload) {
   } else if (payment.status === "pending") {
     const gatewayStatus = String(verified.status || "unsuccessful").toLowerCase();
     const wasCancelled = ["cancelled", "canceled", "abandoned"].includes(gatewayStatus);
+    const isStillProcessing = ["pending", "processing", "in_process", "initiated", "awaiting_payment"].includes(gatewayStatus);
+    // Flutterwave can send an event while a payment is still being processed.
+    // Do not convert an in-flight transaction into a terminal failure.
+    if (isStillProcessing) return;
+    const isTerminalFailure = ["failed", "declined", "rejected", "error", "reversed", "expired", "unsuccessful"].includes(gatewayStatus);
+    if (!wasCancelled && !isTerminalFailure) {
+      console.warn("[subscriptions] Flutterwave webhook returned an unrecognized transaction state; preserving pending payment:", gatewayStatus);
+      return;
+    }
     await Payment.updateOne({ _id: payment._id, status: "pending" }, {
       $set: { status: wasCancelled ? "not_paid" : "failed", "meta.failure": gatewayStatus, "meta.verifiedAt": new Date() },
     });
@@ -459,24 +765,32 @@ async function cancelMySubscription(req, res) {
   try {
     const sub = await Subscription.findOne({ _id: req.params.id, user: req.user._id });
     if (!sub) return res.status(404).json({ message: "Subscription not found." });
-    if (!["active", "past_due", "pending", "non_renewing"].includes(sub.status)) return res.status(400).json({ message: "This subscription cannot be cancelled in its current state." });
-    if (sub.gateway === "flutterwave" && ["active", "past_due", "pending"].includes(sub.status)) {
-      // Flutterwave owns the recurring mandate. This app cannot safely deactivate an individual mandate
-      // through the current documented v3 endpoint; customer must use its gateway cancellation link/dashboard.
-      // Do not falsely mark it cancelled. Return actionable instructions instead.
-      return res.status(409).json({ message: "To stop Flutterwave's automatic card charges, use the cancellation link in Flutterwave's subscription reminder email or contact Marketplace support to cancel it in the Flutterwave dashboard. The app has not marked this subscription cancelled." });
+    if (!["active", "past_due", "pending", "non_renewing"].includes(sub.status)) {
+      return res.status(400).json({ message: "This subscription cannot be cancelled in its current state." });
     }
-    sub.autoRenew = false;
-    sub.cancelAtPeriodEnd = true;
-    sub.status = sub.currentPeriodEnd && sub.currentPeriodEnd > new Date() ? "non_renewing" : "cancelled";
-    sub.cancelledAt = new Date();
-    sub.nextRetryAt = null;
-    await sub.save();
-    await notify({ userId: sub.user, type: "payment", title: "Subscription cancellation scheduled", message: "Your subscription will not renew. Access remains available until the end of the paid period.", link: "/dashboard/settings" });
+
+    if (sub.gateway === "flutterwave") {
+      if (sub.status === "non_renewing" && !sub.autoRenew) {
+        return res.json({ message: "Automatic renewal has already been stopped. Access remains until the paid period ends.", subscription: sub });
+      }
+      await cancelFlutterwaveSubscription(sub);
+    } else {
+      sub.autoRenew = false;
+      sub.cancelAtPeriodEnd = true;
+      sub.status = sub.currentPeriodEnd && sub.currentPeriodEnd > new Date() ? "non_renewing" : "cancelled";
+      sub.cancelledAt = new Date();
+      sub.nextRetryAt = null;
+      await sub.save();
+    }
+
+    await notify({ userId: sub.user, type: "payment", title: "Subscription cancellation confirmed", message: "Your subscription will not renew. Access remains available until the end of the paid period.", link: "/dashboard/settings" });
     return res.json({ message: "Automatic renewal has been stopped. Access remains until the paid period ends.", subscription: sub });
   } catch (err) {
     console.error("[subscriptions] cancel:", err.message);
-    return res.status(500).json({ message: "Could not cancel subscription." });
+    if (/multiple matching|could not identify|identity is incomplete/i.test(err.message)) {
+      return res.status(409).json({ message: err.message });
+    }
+    return res.status(502).json({ message: "Flutterwave could not confirm cancellation. Your Marketplace subscription has not been marked cancelled. Please retry or contact support.", detail: process.env.NODE_ENV === "development" ? err.message : undefined });
   }
 }
 
@@ -505,15 +819,16 @@ async function adminCancelSubscription(req, res) {
   try {
     const sub = await Subscription.findById(req.params.id);
     if (!sub) return res.status(404).json({ message: "Subscription not found." });
-    if (sub.gateway === "flutterwave" && ["active", "past_due", "pending"].includes(sub.status)) {
-      return res.status(409).json({ message: "Cancel this individual Flutterwave mandate in the Flutterwave dashboard, then confirm through its cancellation webhook. Do not cancel the shared payment plan." });
+    if (sub.gateway === "flutterwave") {
+      if (!(sub.status === "non_renewing" && !sub.autoRenew)) await cancelFlutterwaveSubscription(sub);
+    } else {
+      sub.autoRenew = false;
+      sub.cancelAtPeriodEnd = true;
+      sub.status = sub.currentPeriodEnd && sub.currentPeriodEnd > new Date() ? "non_renewing" : "cancelled";
+      sub.cancelledAt = new Date();
+      sub.nextRetryAt = null;
+      await sub.save();
     }
-    sub.autoRenew = false;
-    sub.cancelAtPeriodEnd = true;
-    sub.status = sub.currentPeriodEnd && sub.currentPeriodEnd > new Date() ? "non_renewing" : "cancelled";
-    sub.cancelledAt = new Date();
-    sub.nextRetryAt = null;
-    await sub.save();
     await notify({ userId: sub.user, type: "payment", title: "Subscription cancelled by support", message: "Marketplace support has stopped your subscription from renewing. Access remains until the paid period ends.", link: "/dashboard/settings" });
     return res.json({ message: "Subscription renewal stopped.", subscription: sub });
   } catch (err) { return res.status(500).json({ message: "Could not cancel subscription." }); }

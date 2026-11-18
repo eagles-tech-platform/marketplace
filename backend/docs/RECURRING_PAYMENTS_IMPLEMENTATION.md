@@ -1,3 +1,15 @@
+# Pending initial checkout recovery
+
+The initial checkout flow stores the hosted checkout URL on the corresponding `Payment.meta.checkoutUrl`. If the user returns to Pricing while the subscription is still `pending`, the backend verifies the latest initial payment directly with its gateway:
+
+- Successful gateway result: activate the subscription after checking reference, amount, and currency.
+- Pending/processing/not-yet-found result: return the previously stored checkout URL so the user can continue the same checkout. Do not create a new charge.
+- Confirmed abandoned/cancelled/declined/failed result: mark the payment and subscription `not_paid`/`failed`, then allow a new checkout attempt.
+- Gateway verification error or unknown state: preserve pending status and refuse to create a duplicate charge.
+
+Older pending records created before `meta.checkoutUrl` was persisted cannot have their hosted checkout URL reconstructed from a transaction reference. If the gateway still reports those transactions as pending, the backend deliberately refuses to create a second charge. The customer must use the original checkout tab or wait for a terminal gateway result/support resolution.
+
+`not_paid` is a supported status in both `Payment` and `Subscription` schemas. It represents an initial checkout that did not complete; it is distinct from an active membership and does not block a new purchase.
 # Marketplace recurring payments implementation
 
 This package extends the existing Express + Mongoose payment system. Existing one-time booking, provider-slot, recommendation, verification-badge, payout and webhook flows remain in place. Do not replace `controllers/paymentController.js` or the existing gateway service integrations with a new payment stack.
@@ -16,7 +28,14 @@ This package extends the existing Express + Mongoose payment system. Existing on
 
 Paystack's recurring-charge API is an authorization-token charge initiated by your server, so Marketplace can stop future Paystack charges by disabling `autoRenew` locally. Paystack says reusable authorizations can be charged by the merchant at chosen intervals. Paystack's native Subscriptions API does not retry failed subscription charges, which is why the Marketplace worker implements bounded retries for this Paystack flow.
 
-Flutterwave's current Payment Plans documentation says Flutterwave manages subsequent billing and retries failed charges three additional times at 30-minute intervals. It documents cancellation through the customer's cancellation link in Flutterwave reminder emails, the merchant dashboard, or a cancel-subscription endpoint, but the current public v3 documentation surfaced for this implementation did not provide a verifiable individual-subscription cancellation request schema. **For safety, this build does not call an undocumented endpoint or cancel a shared payment plan**, because cancelling a shared plan can affect every subscriber. The customer cancellation API therefore returns HTTP 409 with instructions for using the Flutterwave reminder cancellation link or Marketplace support to cancel that specific subscription in the Flutterwave dashboard. The `subscription.cancelled` webhook then updates Marketplace access state. Before enabling Flutterwave for production subscriptions, test and document the individual cancellation endpoint available to your specific Flutterwave account/version, then add it to `services/flutterwave.js`.
+Flutterwave manages subsequent billing and retries failed charges. The integration now uses the documented individual-subscription APIs: `GET /v3/subscriptions` to resolve the provider-side subscription ID, then `PUT /v3/subscriptions/{id}/cancel` to cancel only that customer's recurring subscription. It never calls `PUT /v3/payment-plans/{id}/cancel`, because a payment plan can be shared by multiple subscribers. The provider-side ID is saved as `gatewaySubscriptionId` when it can be resolved after the initial verified payment. Older records are resolved at cancellation time using the customer's email and payment-plan ID; the operation fails closed if the match is missing or ambiguous. Marketplace only marks renewal stopped after Flutterwave returns a successful response containing the same subscription ID and a cancelled/deactivated status. The cancellation webhook is also matched to one local subscription, never bulk-updated across every customer sharing a plan. Paid access remains until `currentPeriodEnd`.
+
+Official Flutterwave references (v3):
+- Get subscriptions: https://developer.flutterwave.com/api/subscriptions/get-all-subscriptions
+- Deactivate one subscription: https://developer.flutterwave.com/api/subscriptions/cancel-a-subscription-1
+- Payment Plans overview and individual-vs-plan cancellation distinction: https://developer.flutterwave.com/docs/recurring-payments/payment-plans
+
+Deployment requirement: verify that the production `FLUTTERWAVE_SECRET_KEY` belongs to the same Flutterwave account/environment that owns the recurring subscriptions. Test the full flow with a sandbox recurring payment before deploying, then verify one individual cancellation in the production account with a controlled test subscription. Existing subscriptions that cannot be uniquely resolved will return a conflict rather than risk cancelling another customer's subscription.
 
 This is an intentional safety limitation, not a claim that Flutterwave cannot cancel subscriptions.
 

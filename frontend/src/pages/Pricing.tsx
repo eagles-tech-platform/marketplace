@@ -116,6 +116,7 @@ export default function Pricing() {
   }, [canCustomer, canProvider, isAuthenticated, user?.activeRole]);
 
   const mySub = subscriptions.find((item) => item.audience === audience) ?? null;
+  const hasPendingCheckout = mySub?.status === "pending";
   const isFoundingFree = mySub?.status === "founding_free";
   const recurringEnabled = Boolean(capabilities?.recurringEnabled && capabilities.mode === "live",);
   const selectedGateway = capabilities?.gateways?.[gateway];
@@ -217,11 +218,11 @@ export default function Pricing() {
       setErrorMessage("This plan is missing its plan ID. Please refresh and try again.");
       return;
     }
-    if (!consent) {
+    if (!consent && !hasPendingCheckout) {
       setErrorMessage("Please confirm the recurring billing authorization before continuing.",);
       return;
     }
-    if (!canCheckout) {
+    if (!canCheckout && !hasPendingCheckout) {
       setErrorMessage(
         capabilities?.mode === "simulate"
           ? "Recurring subscriptions are unavailable while the backend is in simulate mode."
@@ -241,6 +242,13 @@ export default function Pricing() {
         audience,
         consent: true,
       });
+
+      if (result.alreadyPaid) {
+        setNoticeMessage(result.message || "Your previous payment has been verified and your subscription is active.");
+        await refreshSubscriptionData();
+        setSubscribing(null);
+        return;
+      }
 
       if (!result.checkoutUrl) {
         throw new Error(
@@ -359,6 +367,18 @@ export default function Pricing() {
                 — no subscription charge until then.
               </p>
             </div>
+          </div>
+        )}
+
+        {mySub?.status === "pending" && (
+          <div className="mb-6 rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+            <div className="flex items-center gap-2 font-semibold">
+              <Clock3 className="h-4 w-4" />
+              Payment not completed yet
+            </div>
+            <p className="mt-1">
+              Your previous checkout is still being checked. Select the same plan and choose Continue Previous Payment to reopen the saved checkout. We will not create a second charge while the first attempt is pending.
+            </p>
           </div>
         )}
 
@@ -698,15 +718,17 @@ export default function Pricing() {
                       disabled={
                         !hasPrice ||
                         !planId ||
-                        !canCheckout ||
-                        !consent ||
+                        (!canCheckout && !hasPendingCheckout) ||
+                        (!consent && !hasPendingCheckout) ||
                         subscribing === planId
                       }
                       className="w-full rounded-xl bg-gradient-to-r from-teal-500 to-orange-500 text-white"
                     >
                       {subscribing === planId
                         ? "Opening secure checkout..."
-                        : isFoundingFree
+                        : mySub?.status === "pending"
+                          ? "Continue Previous Payment"
+                          : isFoundingFree
                           ? "Switch Plan"
                           : "Continue to Payment"}
                     </Button>

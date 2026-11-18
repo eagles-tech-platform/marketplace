@@ -8,7 +8,7 @@ const subscriptionSchema = new mongoose.Schema({
   currency: { type: String, enum: ["NGN", "USD"], required: true, default: "NGN" },
   amount: { type: Number, min: 0, default: 0 },
   gateway: { type: String, enum: ["paystack", "flutterwave"] },
-  status: { type: String, enum: ["pending", "active", "past_due", "non_renewing", "cancelled", "expired", "founding_free", "none"], default: "pending", index: true },
+  status: { type: String, enum: ["pending", "not_paid", "active", "past_due", "non_renewing", "cancelled", "expired", "founding_free", "none"], default: "pending", index: true },
   autoRenew: { type: Boolean, default: true },
   cancelAtPeriodEnd: { type: Boolean, default: false },
   currentPeriodStart: Date,

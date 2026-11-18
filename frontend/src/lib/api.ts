@@ -349,7 +349,7 @@ export type PaymentItem = {
   provider: PaymentGateway | "bank_transfer";
   amount: number;
   currency: string;
-  status: "pending" | "success" | "failed" | "refunded";
+  status: "pending" | "success" | "not_paid" | "failed" | "refunded";
   reference: string;
 };
 
@@ -602,6 +602,7 @@ export type BillingInterval = "monthly" | "quarterly" | "annual";
 export type SubscriptionGateway = "paystack" | "flutterwave";
 export type SubscriptionStatus =
   | "pending"
+  | "not_paid"
   | "active"
   | "past_due"
   | "non_renewing"
@@ -660,10 +661,10 @@ export type SubscriptionPayment = {
   amount: number;
   currency: string;
   provider: SubscriptionGateway;
-  status: "pending" | "success" | "failed" | "refunded";
+  status: "pending" | "success" | "not_paid" | "failed" | "refunded";
   reference: string;
   createdAt: string;
-  meta?: { subscriptionId?: string; audience?: SubscriptionAudience; interval?: BillingInterval };
+  meta?: { subscriptionId?: string; audience?: SubscriptionAudience; interval?: BillingInterval; checkoutUrl?: string };
 };
 
 export type BillingCapabilities = {
@@ -679,7 +680,7 @@ export type BillingCapabilities = {
 
 export type SubscriptionCheckout = {
   message: string;
-  checkoutUrl: string;
+  checkoutUrl?: string;
   reference: string;
   subscriptionId: string;
   gateway: SubscriptionGateway;
@@ -687,6 +688,8 @@ export type SubscriptionCheckout = {
   amount: number;
   interval: BillingInterval;
   audience: SubscriptionAudience;
+  resumed?: boolean;
+  alreadyPaid?: boolean;
 };
 
 export const subscriptionApi = {
@@ -712,10 +715,15 @@ export const subscriptionApi = {
     consent: true;
   }) => api.post<SubscriptionCheckout>("/subscriptions/subscribe", payload),
 
-  verify: (reference: string, transactionId?: string) =>
-    api.get<{ status: "success" | "pending"; payment?: SubscriptionPayment; subscription?: MySubscription }>(
-      `/subscriptions/verify/${encodeURIComponent(reference)}${transactionId ? `?transaction_id=${encodeURIComponent(transactionId)}` : ""}`
-    ),
+  verify: (reference: string, transactionId?: string, callbackStatus?: string) => {
+    const params = new URLSearchParams();
+    if (transactionId) params.set("transaction_id", transactionId);
+    if (callbackStatus) params.set("status", callbackStatus);
+    const query = params.toString();
+    return api.get<{ status: "success" | "pending" | "not_paid" | "failed"; payment?: SubscriptionPayment; subscription?: MySubscription }>(
+      `/subscriptions/verify/${encodeURIComponent(reference)}${query ? `?${query}` : ""}`
+    );
+  },
 
   cancel: (id: string) =>
     api.post<{ message: string; subscription: MySubscription }>(`/subscriptions/${encodeURIComponent(id)}/cancel`),

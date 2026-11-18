@@ -171,6 +171,42 @@ async function verifyById(transactionId) {
   return data.data;
 }
 
+/**
+ * Lists individual customer subscriptions. This is deliberately distinct
+ * from payment plans: cancelling a subscription must never cancel the shared
+ * plan used by other Marketplace customers.
+ * https://developer.flutterwave.com/api/subscriptions/get-all-subscriptions
+ */
+async function listSubscriptions({ email, planId, transactionId, status, page = 1 }) {
+  const params = new URLSearchParams();
+  if (email) params.set("email", String(email));
+  if (planId) params.set("plan", String(planId));
+  if (transactionId) params.set("transaction_id", String(transactionId));
+  if (status) params.set("status", String(status));
+  params.set("page", String(page));
+  const data = await request(`/subscriptions?${params.toString()}`);
+  if (data.status !== "success" || !Array.isArray(data.data)) {
+    throw new Error(data.message || "Could not retrieve Flutterwave subscriptions.");
+  }
+  return data.data;
+}
+
+/** Deactivates one customer's subscription, never the shared payment plan. */
+async function cancelSubscription(subscriptionId) {
+  const id = String(subscriptionId || "").trim();
+  if (!/^\d+$/.test(id)) throw new Error("A valid Flutterwave subscription ID is required.");
+  const data = await request(`/subscriptions/${encodeURIComponent(id)}/cancel`, { method: "PUT" });
+  if (data.status !== "success" || !data.data) {
+    throw new Error(data.message || "Flutterwave did not confirm subscription cancellation.");
+  }
+  const returnedId = String(data.data.id || "");
+  const returnedStatus = String(data.data.status || "").toLowerCase();
+  if (returnedId !== id || !["cancelled", "canceled", "deactivated"].includes(returnedStatus)) {
+    throw new Error("Flutterwave returned an unconfirmed cancellation response.");
+  }
+  return data.data;
+}
+
 /** Current Flutterwave webhook signature: HMAC-SHA256(raw body, secret hash), base64. */
 function verifyWebhookSignature(rawBody, signatureHeader) {
   const secret = process.env.FLW_SECRET_HASH || process.env.FLW_WEBHOOK_HASH;
@@ -193,5 +229,7 @@ module.exports = {
   verifyByReference,
   createPaymentPlan,
   verifyById,
+  listSubscriptions,
+  cancelSubscription,
   verifyWebhookSignature,
 };

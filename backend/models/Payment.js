@@ -12,7 +12,7 @@ const paymentSchema = new mongoose.Schema(
     provider: { type: String, enum: ["paystack", "flutterwave", "bank_transfer"], required: true },
     amount: { type: Number, required: true },
     currency: { type: String, default: "NGN" },
-    status: { type: String, enum: ["pending", "success", "failed", "refunded"], default: "pending" },
+    status: { type: String, enum: ["pending", "success", "not_paid", "failed", "refunded"], default: "pending" },
     reference: { type: String, unique: true, sparse: true },
     meta: { type: Object, default: {} },
   },
